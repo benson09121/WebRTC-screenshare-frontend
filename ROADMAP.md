@@ -143,7 +143,7 @@ Duplicate roadmap entries for movie invitations, diagnostics export, and browser
 - [x] Make optional `RTCRtpSender.setStreams()` association non-fatal so a browser-specific exception cannot prevent the answer from being sent.
 - [x] Guard answer/candidate work against a peer connection that was replaced while asynchronous negotiation was running.
 - [x] Clear an obsolete WebSocket message handler when signaling reconnects.
-- [ ] **P0 — Add a negotiation generation ID to offers, answers, and candidates to reject every late message from an older negotiation.**
+- [x] **P0 — Add a negotiation generation ID to offers, answers, and candidates to reject every late message from an older negotiation.**
 - [ ] **P0 — Add a two-browser Playwright reconnect test covering signaling-only loss, transient ICE loss, ICE failure, and a real peer departure.**
 
 ### Does a nearer STUN or TURN server make it faster?
@@ -151,6 +151,7 @@ Duplicate roadmap entries for movie invitations, diagnostics export, and browser
 - The reported sample—direct UDP, 8 ms round trip, and 0% packet loss—already has a healthy direct transport. STUN helps discover candidates during setup and is not in the ongoing media path. TURN carries media only when direct connectivity fails, so changing TURN cannot improve that direct call.
 - [x] Keep trickle ICE enabled by forwarding each candidate as it becomes available instead of waiting for gathering to complete.
 - [x] Accept comma-separated STUN and TURN URLs so production can provide regional endpoints plus UDP and TCP/TLS fallbacks.
+- [x] Add a backend `/ice-servers` endpoint (plus WebSocket `get-ice-servers` fallback) to mint short-lived Cloudflare Realtime TURN credentials from server-side `.env` keys without exposing API tokens to the browser.
 - [ ] **P2 — Provision geographically distributed TURN endpoints and select them through latency-aware DNS, Anycast, or deployment-region configuration.**
 - [ ] **P2 — Use short-lived TURN credentials and monitor direct-versus-relay success rates without storing call content or persistent user identities.**
 - A browser does not guarantee that ordering several TURN URLs makes it choose the geographically nearest server. Production locality should be handled by the TURN provider or deployment routing.

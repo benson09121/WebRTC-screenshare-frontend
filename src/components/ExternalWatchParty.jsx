@@ -92,13 +92,17 @@ const supportsExtensionVersion = (version) => {
 
 const posterUrl = (path) =>
   path
-    ? (/^https:\/\//.test(path) ? path : `https://image.tmdb.org/t/p/w342${path.startsWith('/') ? path : `/${path}`}`)
+    ? /^https:\/\//.test(path)
+      ? path
+      : `https://image.tmdb.org/t/p/w342${path.startsWith('/') ? path : `/${path}`}`
     : null;
 
 const episodeLabel = (media) =>
-  media?.mediaType === 'anime' ? `Episode ${media.episode} · ${media.audioLanguage === 'dub' ? 'English dub' : 'Japanese sub'}` : media?.mediaType === 'tv'
-    ? `S${String(media.season).padStart(2, '0')} E${String(media.episode).padStart(2, '0')}${media.episodeTitle ? ` · ${media.episodeTitle}` : ''}`
-    : null;
+  media?.mediaType === 'anime'
+    ? `Episode ${media.episode} · ${media.audioLanguage === 'dub' ? 'English dub' : 'Japanese sub'}`
+    : media?.mediaType === 'tv'
+      ? `S${String(media.season).padStart(2, '0')} E${String(media.episode).padStart(2, '0')}${media.episodeTitle ? ` · ${media.episodeTitle}` : ''}`
+      : null;
 
 const MediaSummary = ({ media }) => {
   const selectedEpisode = episodeLabel(media);

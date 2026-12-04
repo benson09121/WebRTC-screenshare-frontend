@@ -84,7 +84,10 @@ export const SeriesEpisodeDrawer = ({ media, onSelect, hidden = false }) => {
     return () => window.cancelAnimationFrame(frame);
   }, [open, seasons.length, selectedSeason]);
 
-  if (media?.mediaType === 'anime') return <AnimeEpisodeDrawer media={media} onSelect={onSelect} hidden={hidden} />;
+  if (media?.mediaType === 'anime')
+    return (
+      <AnimeEpisodeDrawer media={media} onSelect={onSelect} hidden={hidden} />
+    );
   if (media?.mediaType !== 'tv') return null;
 
   const scrollSeasons = (direction) => {

@@ -24,7 +24,11 @@ export const normalizeExternalWatchMedia = (value) => {
   )
     return null;
   const anime = value.mediaType === 'anime';
-  if (anime !== (getExternalWatchProvider(value.providerId).catalog === 'anilist')) return null;
+  if (
+    anime !==
+    (getExternalWatchProvider(value.providerId).catalog === 'anilist')
+  )
+    return null;
   const sourceId = positiveInteger(anime ? value.anilistId : value.tmdbId);
   if (!sourceId) return null;
   const title = boundedText(value.title, 160);
@@ -39,7 +43,8 @@ export const normalizeExternalWatchMedia = (value) => {
   };
   if (anime) {
     media.episode = positiveInteger(value.episode);
-    if (!media.episode || !['sub', 'dub'].includes(value.audioLanguage)) return null;
+    if (!media.episode || !['sub', 'dub'].includes(value.audioLanguage))
+      return null;
     media.audioLanguage = value.audioLanguage;
     media.episodeTitle = boundedText(value.episodeTitle, 160) || null;
   }

@@ -35,40 +35,31 @@ import {
   normalizeChatMessagePayload,
   normalizeChatReactionPayload,
 } from '../lib/chatProtocol';
+import {
+  applyNoiseCancellationToTrack,
+  createVoiceProcessingChain,
+} from '../lib/noiseCancellation';
+import { normalizeScreenshotDelay } from '../lib/screenshot';
+import {
+  buildFallbackIceServers,
+  deriveSignalingHttpOrigin,
+  normalizeIceServersPayload,
+} from '../lib/iceServers';
+import {
+  isDataChannelHealthy,
+  isStaleNegotiationGeneration,
+  shouldPreserveConnectedCallOnPeerJoined,
+} from '../lib/signalingStability';
 import { WebRTCContext } from './useWebRTC';
 
 const EXTERNAL_MEDIA_SWITCH_GUARD_MS = 750;
 const CONNECTION_RECOVERY_TIMEOUT_MS = 10000;
 const MAX_CONNECTION_RECOVERY_ATTEMPTS = 3;
+const ICE_SERVERS_CACHE_MS = 5 * 60 * 1000;
+const ICE_SERVERS_FETCH_TIMEOUT_MS = 3500;
+const ICE_SERVERS_WS_TIMEOUT_MS = 2500;
 
-const getIceServers = () => {
-  const configuredStunUrls = import.meta.env.VITE_STUN_URLS?.split(',')
-    .map((url) => url.trim())
-    .filter(Boolean);
-  const servers = [
-    {
-      urls: configuredStunUrls?.length
-        ? configuredStunUrls
-        : ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'],
-    },
-  ];
-
-  const configuredTurnUrls = (
-    import.meta.env.VITE_TURN_URLS || import.meta.env.VITE_TURN_URL
-  )
-    ?.split(',')
-    .map((url) => url.trim())
-    .filter(Boolean);
-  if (configuredTurnUrls?.length) {
-    servers.push({
-      urls: configuredTurnUrls,
-      username: import.meta.env.VITE_TURN_USERNAME,
-      credential: import.meta.env.VITE_TURN_PASSWORD,
-    });
-  }
-
-  return { iceServers: servers };
-};
+const getFallbackIceServers = () => buildFallbackIceServers(import.meta.env);
 
 const isSameExternalSeries = (session, media) =>
   Boolean(
@@ -88,7 +79,8 @@ const isSameExternalMedia = (left, right) =>
     left.tmdbId === right.tmdbId &&
     left.anilistId === right.anilistId &&
     (left.mediaType !== 'anime' ||
-      (left.episode === right.episode && left.audioLanguage === right.audioLanguage)) &&
+      (left.episode === right.episode &&
+        left.audioLanguage === right.audioLanguage)) &&
     (left.mediaType !== 'tv' ||
       (left.season === right.season && left.episode === right.episode)),
   );
@@ -153,6 +145,13 @@ export const WebRTCProvider = ({ children }) => {
   const outgoingExternalWatchProposalRef = useRef(null);
   const externalWatchSessionRef = useRef(null);
   const externalWatchRevisionRef = useRef(0);
+  const remotePeerClientIdRef = useRef(null);
+  const negotiationGenerationRef = useRef(0);
+  const peerLeftVerifyTimerRef = useRef(null);
+  const confirmPeerLeftRef = useRef(null);
+  const iceServersConfigRef = useRef(null);
+  const iceServersFetchedAtRef = useRef(0);
+  const iceServersPromiseRef = useRef(null);
 
   const [remoteStream, setRemoteStream] = useState(null);
   const [remoteScreenStream, setRemoteScreenStream] = useState(null);
@@ -197,11 +196,38 @@ export const WebRTCProvider = ({ children }) => {
   const [isPresentationMode, setIsPresentationMode] = useState(false);
   const [selectedStageView, setSelectedStageView] = useState('remote-camera');
   const [microphoneLevel, setMicrophoneLevel] = useState(100);
+  const [isNoiseCancellationEnabled, setIsNoiseCancellationEnabled] =
+    useState(true);
+  const [screenshotDelay, setScreenshotDelayState] = useState(0);
+  const [screenshotCountdown, setScreenshotCountdown] = useState(null);
   const microphoneGainRef = useRef(null);
+  const voiceProcessingChainRef = useRef(null);
+  const stageScreenshotHandlerRef = useRef(null);
+
+  const setScreenshotDelay = useCallback((value) => {
+    setScreenshotDelayState(normalizeScreenshotDelay(value));
+  }, []);
+
+  const registerStageScreenshotHandler = useCallback((handler) => {
+    stageScreenshotHandlerRef.current = handler;
+    return () => {
+      if (stageScreenshotHandlerRef.current === handler) {
+        stageScreenshotHandlerRef.current = null;
+      }
+    };
+  }, []);
+
+  const takeStageScreenshot = useCallback(async (options) => {
+    if (typeof stageScreenshotHandlerRef.current === 'function') {
+      return stageScreenshotHandlerRef.current(options);
+    }
+    return false;
+  }, []);
 
   useEffect(() => {
     const track = localStream?.getAudioTracks()[0];
     if (!track) return undefined;
+    applyNoiseCancellationToTrack(track, isNoiseCancellationEnabled);
     const AudioContextClass = window.AudioContext || window.webkitAudioContext;
     if (!AudioContextClass) return undefined;
     const context = new AudioContextClass();
@@ -209,20 +235,26 @@ export const WebRTCProvider = ({ children }) => {
     const gain = context.createGain();
     const destination = context.createMediaStreamDestination();
     gain.gain.value = microphoneLevel / 100;
-    source.connect(gain).connect(destination);
+    const voiceChain = createVoiceProcessingChain(context, {
+      source,
+      gain,
+      destination,
+    });
+    voiceChain.setEnabled(isNoiseCancellationEnabled);
     microphoneGainRef.current = gain;
+    voiceProcessingChainRef.current = voiceChain;
     const output = destination.stream.getAudioTracks()[0];
     outgoingAudioTrackRef.current = output;
     getSender('audio')?.replaceTrack(output).catch(console.warn);
     context.resume().catch(console.warn);
     return () => {
       microphoneGainRef.current = null;
-      source.disconnect();
-      gain.disconnect();
+      voiceProcessingChainRef.current = null;
+      voiceChain.dispose();
       output.stop();
       context.close().catch(console.warn);
     };
-    // Rebuild only when capture changes; the level effect updates gain in place.
+    // Rebuild only when capture changes; the level and noise-cancellation effects update in place.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [localStream]);
 
@@ -230,6 +262,14 @@ export const WebRTCProvider = ({ children }) => {
     if (microphoneGainRef.current)
       microphoneGainRef.current.gain.value = microphoneLevel / 100;
   }, [microphoneLevel]);
+
+  useEffect(() => {
+    const track = localStream?.getAudioTracks()[0];
+    if (track) {
+      applyNoiseCancellationToTrack(track, isNoiseCancellationEnabled);
+    }
+    voiceProcessingChainRef.current?.setEnabled(isNoiseCancellationEnabled);
+  }, [isNoiseCancellationEnabled, localStream]);
 
   const setOutgoingExternalWatchProposal = useCallback((value) => {
     outgoingExternalWatchProposalRef.current = value;
@@ -356,6 +396,119 @@ export const WebRTCProvider = ({ children }) => {
 
   const pendingCandidates = useRef([]);
 
+  const clearPeerLeftVerifyTimer = useCallback(() => {
+    if (peerLeftVerifyTimerRef.current) {
+      window.clearTimeout(peerLeftVerifyTimerRef.current);
+      peerLeftVerifyTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => clearPeerLeftVerifyTimer(), [clearPeerLeftVerifyTimer]);
+
+  const fetchIceServersOverWebSocket = useCallback(() => {
+    const socket = signalingSocketRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return Promise.resolve(null);
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (config) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        socket.removeEventListener?.('message', onMessage);
+        resolve(config);
+      };
+
+      const onMessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg?.type !== 'ice-servers') return;
+          finish(normalizeIceServersPayload(msg));
+        } catch {
+          // Ignore unrelated or malformed signaling payloads
+        }
+      };
+
+      const timer = window.setTimeout(
+        () => finish(null),
+        ICE_SERVERS_WS_TIMEOUT_MS,
+      );
+      socket.addEventListener?.('message', onMessage);
+      try {
+        socket.send(JSON.stringify({ type: 'get-ice-servers' }));
+      } catch {
+        finish(null);
+      }
+    });
+  }, []);
+
+  const ensureIceServers = useCallback(async () => {
+    if (
+      iceServersConfigRef.current &&
+      Date.now() - iceServersFetchedAtRef.current < ICE_SERVERS_CACHE_MS
+    ) {
+      return iceServersConfigRef.current;
+    }
+
+    if (iceServersPromiseRef.current) {
+      return iceServersPromiseRef.current;
+    }
+
+    const requestPromise = (async () => {
+      const httpOrigin = deriveSignalingHttpOrigin(wsUrl);
+      if (httpOrigin && typeof fetch === 'function') {
+        const controller =
+          typeof AbortController === 'function' ? new AbortController() : null;
+        const timeoutId = controller
+          ? window.setTimeout(
+              () => controller.abort(),
+              ICE_SERVERS_FETCH_TIMEOUT_MS,
+            )
+          : null;
+        try {
+          const response = await fetch(`${httpOrigin}/ice-servers`, {
+            method: 'GET',
+            cache: 'no-store',
+            ...(controller ? { signal: controller.signal } : {}),
+          });
+          if (response.ok) {
+            const payload = await response.json();
+            const normalized = normalizeIceServersPayload(payload);
+            if (normalized) {
+              iceServersConfigRef.current = normalized;
+              iceServersFetchedAtRef.current = Date.now();
+              return normalized;
+            }
+          }
+        } catch {
+          // Fall back to signaling WebSocket or static environment ICE config
+        } finally {
+          if (timeoutId !== null) window.clearTimeout(timeoutId);
+        }
+      }
+
+      const wsConfig = await fetchIceServersOverWebSocket();
+      if (wsConfig) {
+        iceServersConfigRef.current = wsConfig;
+        iceServersFetchedAtRef.current = Date.now();
+        return wsConfig;
+      }
+
+      return iceServersConfigRef.current || getFallbackIceServers();
+    })();
+
+    iceServersPromiseRef.current = requestPromise;
+    try {
+      return await requestPromise;
+    } finally {
+      if (iceServersPromiseRef.current === requestPromise) {
+        iceServersPromiseRef.current = null;
+      }
+    }
+  }, [fetchIceServersOverWebSocket, wsUrl]);
+
   const clearConnectionRecoveryTimer = useCallback((resetAttempts = false) => {
     if (connectionRecoveryTimerRef.current) {
       window.clearTimeout(connectionRecoveryTimerRef.current);
@@ -399,6 +552,7 @@ export const WebRTCProvider = ({ children }) => {
         reason,
         externalWatchSessionRef.current,
       );
+      clearPeerLeftVerifyTimer();
       if (disconnectRecoveryTimerRef.current) {
         window.clearTimeout(disconnectRecoveryTimerRef.current);
         disconnectRecoveryTimerRef.current = null;
@@ -450,14 +604,43 @@ export const WebRTCProvider = ({ children }) => {
     },
     [
       clearConnectionRecoveryTimer,
+      clearPeerLeftVerifyTimer,
       setExternalWatchSession,
       setOutgoingExternalWatchProposal,
     ],
   );
 
+  const confirmPeerLeft = useCallback(() => {
+    clearPeerLeftVerifyTimer();
+    remotePeerClientIdRef.current = null;
+    resetRemotePeer('peer-left-with-active-session');
+    chatMessagesRef.current = [];
+    setChatMessages([]);
+    setUnreadCount(0);
+    setIsChatOpen(false);
+    setPeerPresence('left');
+  }, [clearPeerLeftVerifyTimer, resetRemotePeer, setIsChatOpen]);
+  confirmPeerLeftRef.current = confirmPeerLeft;
+
   const handleDataMessage = (event) => {
     try {
       const data = JSON.parse(event.data);
+      if (data.type === 'p2p-keepalive-ping') {
+        if (dataChannelRef.current?.readyState === 'open') {
+          dataChannelRef.current.send(
+            JSON.stringify({ type: 'p2p-keepalive-pong', ts: data.ts }),
+          );
+        }
+        return;
+      }
+      if (data.type === 'p2p-keepalive-pong') {
+        clearPeerLeftVerifyTimer();
+        return;
+      }
+      if (data.type === 'peer-leaving') {
+        confirmPeerLeftRef.current?.();
+        return;
+      }
       if (data?.playActionSound === true) {
         callSoundPlayerRef.current?.play(getCallSound(data));
       }
@@ -948,9 +1131,13 @@ export const WebRTCProvider = ({ children }) => {
       } catch {
         return;
       }
+      if (msg.type === 'pong' || msg.type === 'ice-servers') return;
       console.log('[Signaling] Received message:', msg.type);
 
       if (msg.type === 'room-joined') {
+        if (typeof msg.peerClientId === 'string' && msg.peerClientId) {
+          remotePeerClientIdRef.current = msg.peerClientId;
+        }
         setRoomError(null);
         const mediaConnected = pcRef.current?.connectionState === 'connected';
         if (mediaConnected) {
@@ -960,26 +1147,49 @@ export const WebRTCProvider = ({ children }) => {
           setPeerPresence(msg.participantCount > 1 ? 'joining' : 'waiting');
         }
       } else if (msg.type === 'room-full') {
+        remotePeerClientIdRef.current = null;
         resetRemotePeer();
         setRoomError('That room already has two participants.');
         setRoomId(null);
         setPeerPresence('waiting');
       } else if (msg.type === 'room-error') {
+        remotePeerClientIdRef.current = null;
         resetRemotePeer();
         setRoomError(msg.message || 'Unable to join that room.');
         setRoomId(null);
       } else if (msg.type === 'peer-left') {
-        resetRemotePeer('peer-left-with-active-session');
-        chatMessagesRef.current = [];
-        setChatMessages([]);
-        setUnreadCount(0);
-        setIsChatOpen(false);
-        setPeerPresence('left');
+        if (
+          msg.explicit === true ||
+          !isDataChannelHealthy(
+            pcRef.current?.connectionState,
+            dataChannelRef.current?.readyState,
+          )
+        ) {
+          confirmPeerLeftRef.current?.();
+          return;
+        }
+
+        clearPeerLeftVerifyTimer();
+        try {
+          dataChannelRef.current.send(
+            JSON.stringify({ type: 'p2p-keepalive-ping', ts: Date.now() }),
+          );
+          peerLeftVerifyTimerRef.current = window.setTimeout(() => {
+            peerLeftVerifyTimerRef.current = null;
+            confirmPeerLeftRef.current?.();
+          }, 2500);
+        } catch {
+          confirmPeerLeftRef.current?.();
+        }
       } else if (msg.type === 'peer-reconnecting') {
         // The signaling socket can reconnect while the direct media path remains healthy.
         if (pcRef.current?.connectionState !== 'connected')
           setPeerPresence('reconnecting');
       } else if (msg.type === 'peer-reconnected') {
+        clearPeerLeftVerifyTimer();
+        if (typeof msg.peerClientId === 'string' && msg.peerClientId) {
+          remotePeerClientIdRef.current = msg.peerClientId;
+        }
         if (pcRef.current?.connectionState === 'connected') {
           setConnected(true);
           setPeerPresence('connected');
@@ -999,6 +1209,25 @@ export const WebRTCProvider = ({ children }) => {
           }
         }
       } else if (msg.type === 'peer-joined') {
+        clearPeerLeftVerifyTimer();
+        if (
+          shouldPreserveConnectedCallOnPeerJoined({
+            connectionState: pcRef.current?.connectionState,
+            incomingPeerClientId: msg.peerClientId,
+            activePeerClientId: remotePeerClientIdRef.current,
+          })
+        ) {
+          console.log(
+            '[Signaling] Peer rejoined signaling while media is connected; preserving call.',
+          );
+          setConnected(true);
+          setPeerPresence('connected');
+          return;
+        }
+        remotePeerClientIdRef.current =
+          typeof msg.peerClientId === 'string' && msg.peerClientId
+            ? msg.peerClientId
+            : null;
         console.log('[Signaling] Peer joined. Initiating call...');
         resetRemotePeer('peer-joined-with-active-session');
         setPeerPresence('joining');
@@ -1014,7 +1243,22 @@ export const WebRTCProvider = ({ children }) => {
         if (isCallerRef.current)
           await recoverConnectionRef.current?.(pcRef.current, true);
       } else if (msg.type === 'offer') {
+        if (
+          msg.iceRestart &&
+          isStaleNegotiationGeneration(
+            msg.generation,
+            negotiationGenerationRef.current,
+          )
+        )
+          return;
         try {
+          const incomingGeneration =
+            Number.isInteger(msg.generation) && msg.generation > 0
+              ? msg.generation
+              : null;
+          if (incomingGeneration) {
+            negotiationGenerationRef.current = incomingGeneration;
+          }
           clearConnectionRecoveryTimer(true);
           iceRestartInFlightRef.current = false;
           const canReuseConnection = Boolean(
@@ -1022,8 +1266,21 @@ export const WebRTCProvider = ({ children }) => {
             pcRef.current &&
             pcRef.current.signalingState !== 'closed',
           );
+          const preservedCandidates =
+            !canReuseConnection && incomingGeneration
+              ? pendingCandidates.current.filter(
+                  (entry) => entry.generation === incomingGeneration,
+                )
+              : [];
+          if (!canReuseConnection) {
+            await ensureIceServers();
+            if (signalingSocketRef.current !== ws) return;
+          }
           if (pcRef.current && !canReuseConnection)
             resetRemotePeer('renegotiation-offer');
+          if (!canReuseConnection && preservedCandidates.length > 0) {
+            pendingCandidates.current = preservedCandidates;
+          }
           setPeerPresence('joining');
           if (!canReuseConnection) initPeerConnectionRef.current?.(false);
           const pc = pcRef.current;
@@ -1035,10 +1292,17 @@ export const WebRTCProvider = ({ children }) => {
           if (pcRef.current !== pc) return;
           bindTransceivers(pc);
 
-          for (const candidate of pendingCandidates.current) {
+          for (const entry of pendingCandidates.current) {
             if (pcRef.current !== pc) return;
+            if (
+              isStaleNegotiationGeneration(
+                entry.generation,
+                negotiationGenerationRef.current,
+              )
+            )
+              continue;
             try {
-              await pc.addIceCandidate(candidate);
+              await pc.addIceCandidate(entry.candidate);
             } catch (e) {
               console.error('ICE error', e);
             }
@@ -1123,7 +1387,18 @@ export const WebRTCProvider = ({ children }) => {
           await pc.setLocalDescription(answer);
           console.log('[Signaling] Sending answer');
           if (pcRef.current === pc && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify(pc.localDescription));
+            const answerPayload = pc.localDescription.toJSON
+              ? pc.localDescription.toJSON()
+              : {
+                  type: pc.localDescription.type,
+                  sdp: pc.localDescription.sdp,
+                };
+            ws.send(
+              JSON.stringify({
+                ...answerPayload,
+                generation: negotiationGenerationRef.current,
+              }),
+            );
             armConnectionRecoveryTimer(pc);
           }
         } catch (err) {
@@ -1134,6 +1409,13 @@ export const WebRTCProvider = ({ children }) => {
           else setPeerPresence('failed');
         }
       } else if (msg.type === 'answer') {
+        if (
+          isStaleNegotiationGeneration(
+            msg.generation,
+            negotiationGenerationRef.current,
+          )
+        )
+          return;
         const pc = pcRef.current;
         if (!pc) return;
         try {
@@ -1142,9 +1424,16 @@ export const WebRTCProvider = ({ children }) => {
             new RTCSessionDescription({ type: msg.type, sdp: msg.sdp }),
           );
           if (pcRef.current !== pc) return;
-          for (const candidate of pendingCandidates.current) {
+          for (const entry of pendingCandidates.current) {
+            if (
+              isStaleNegotiationGeneration(
+                entry.generation,
+                negotiationGenerationRef.current,
+              )
+            )
+              continue;
             try {
-              await pc.addIceCandidate(candidate);
+              await pc.addIceCandidate(entry.candidate);
             } catch (error) {
               console.warn('ICE error', error);
             }
@@ -1157,6 +1446,13 @@ export const WebRTCProvider = ({ children }) => {
             console.error('[WebRTC] Error handling answer:', error);
         }
       } else if (msg.type === 'candidate') {
+        if (
+          isStaleNegotiationGeneration(
+            msg.generation,
+            negotiationGenerationRef.current,
+          )
+        )
+          return;
         try {
           const candidate = new RTCIceCandidate(msg.candidate);
           if (
@@ -1167,7 +1463,10 @@ export const WebRTCProvider = ({ children }) => {
             await pcRef.current.addIceCandidate(candidate);
             console.log('[WebRTC] Added ICE candidate');
           } else {
-            pendingCandidates.current.push(candidate);
+            pendingCandidates.current.push({
+              candidate,
+              generation: msg.generation ?? null,
+            });
             console.log('[WebRTC] Queued ICE candidate');
           }
         } catch (err) {
@@ -1182,12 +1481,21 @@ export const WebRTCProvider = ({ children }) => {
   }, [
     armConnectionRecoveryTimer,
     clearConnectionRecoveryTimer,
+    clearPeerLeftVerifyTimer,
+    ensureIceServers,
     status,
     ws,
     bindTransceivers,
     resetRemotePeer,
     setIsChatOpen,
   ]);
+
+  useEffect(() => {
+    if (!roomId) return;
+    if (status === 'connected' || !iceServersConfigRef.current) {
+      ensureIceServers().catch(() => {});
+    }
+  }, [roomId, status, ensureIceServers]);
 
   useEffect(() => {
     if (
@@ -1210,7 +1518,9 @@ export const WebRTCProvider = ({ children }) => {
     console.log(`[WebRTC] Initializing PeerConnection (isCaller: ${isCaller})`);
     if (pcRef.current) return;
 
-    const pc = new RTCPeerConnection(getIceServers());
+    const pc = new RTCPeerConnection(
+      iceServersConfigRef.current || getFallbackIceServers(),
+    );
     pcRef.current = pc;
     isCallerRef.current = isCaller;
 
@@ -1220,7 +1530,11 @@ export const WebRTCProvider = ({ children }) => {
       if (event.candidate && socket?.readyState === WebSocket.OPEN) {
         console.log('[WebRTC] Sending ICE candidate');
         socket.send(
-          JSON.stringify({ type: 'candidate', candidate: event.candidate }),
+          JSON.stringify({
+            type: 'candidate',
+            candidate: event.candidate,
+            generation: negotiationGenerationRef.current,
+          }),
         );
       }
     };
@@ -1405,6 +1719,10 @@ export const WebRTCProvider = ({ children }) => {
 
   const startCall = async () => {
     console.log('[WebRTC] Starting call...');
+    await ensureIceServers();
+    if (signalingSocketRef.current?.readyState !== WebSocket.OPEN) {
+      throw new Error('The signaling connection is not ready.');
+    }
     initPeerConnection(true);
 
     const pc = pcRef.current;
@@ -1417,10 +1735,17 @@ export const WebRTCProvider = ({ children }) => {
     configureDataChannel(dc);
 
     const offer = await pc.createOffer();
+    const generation = ++negotiationGenerationRef.current;
     await pc.setLocalDescription(offer);
     if (pcRef.current !== pc || signalingSocketRef.current !== socket) return;
     console.log('[Signaling] Sending offer');
-    socket.send(JSON.stringify(pc.localDescription));
+    const offerPayload = pc.localDescription.toJSON
+      ? pc.localDescription.toJSON()
+      : {
+          type: pc.localDescription.type,
+          sdp: pc.localDescription.sdp,
+        };
+    socket.send(JSON.stringify({ ...offerPayload, generation }));
     armConnectionRecoveryTimer(pc);
   };
   startCallRef.current = startCall;
@@ -1439,6 +1764,7 @@ export const WebRTCProvider = ({ children }) => {
 
     iceRestartInFlightRef.current = true;
     try {
+      const generation = ++negotiationGenerationRef.current;
       pc.restartIce();
       const offer = await pc.createOffer({ iceRestart: true });
       await pc.setLocalDescription(offer);
@@ -1447,7 +1773,11 @@ export const WebRTCProvider = ({ children }) => {
         return;
       }
       socket.send(
-        JSON.stringify({ ...pc.localDescription.toJSON(), iceRestart: true }),
+        JSON.stringify({
+          ...pc.localDescription.toJSON(),
+          iceRestart: true,
+          generation,
+        }),
       );
       armConnectionRecoveryTimer(pc);
       return true;
@@ -1506,6 +1836,10 @@ export const WebRTCProvider = ({ children }) => {
     if (socket?.readyState === WebSocket.OPEN) {
       iceRestartInFlightRef.current = true;
       socket.send(JSON.stringify({ type: 'ice-restart-request' }));
+      armConnectionRecoveryTimer(pc);
+      return;
+    }
+    if (attempt < MAX_CONNECTION_RECOVERY_ATTEMPTS) {
       armConnectionRecoveryTimer(pc);
       return;
     }
@@ -1811,6 +2145,22 @@ export const WebRTCProvider = ({ children }) => {
   }, [setExternalWatchSession, setOutgoingExternalWatchProposal]);
 
   const endCall = () => {
+    clearPeerLeftVerifyTimer();
+    remotePeerClientIdRef.current = null;
+    if (dataChannelRef.current?.readyState === 'open') {
+      try {
+        dataChannelRef.current.send(JSON.stringify({ type: 'peer-leaving' }));
+      } catch {
+        // Ignore teardown send failure
+      }
+    }
+    if (signalingSocketRef.current?.readyState === WebSocket.OPEN) {
+      try {
+        signalingSocketRef.current.send(JSON.stringify({ type: 'leave-room' }));
+      } catch {
+        // Ignore teardown send failure
+      }
+    }
     resetRemotePeer();
     localStreamRef.current?.getTracks().forEach((track) => track.stop());
     localScreenStreamRef.current?.getTracks().forEach((track) => track.stop());
@@ -2055,6 +2405,14 @@ export const WebRTCProvider = ({ children }) => {
         selectedStageView,
         microphoneLevel,
         setMicrophoneLevel,
+        isNoiseCancellationEnabled,
+        setIsNoiseCancellationEnabled,
+        screenshotDelay,
+        setScreenshotDelay,
+        screenshotCountdown,
+        setScreenshotCountdown,
+        registerStageScreenshotHandler,
+        takeStageScreenshot,
         setSelectedStageView,
         isChatOpen,
         setIsChatOpen,

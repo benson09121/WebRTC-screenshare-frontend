@@ -18,7 +18,36 @@ const loadImage = (file) =>
 
 const dataUrlBytes = (value) => Math.ceil((value.length * 3) / 4);
 
-export const prepareChatImage = async (file) => {
+export const extractClipboardImageFile = (clipboardData) => {
+  if (!clipboardData) return null;
+
+  const items = Array.from(clipboardData.items || []);
+  for (const item of items) {
+    if (
+      (!item?.kind || item.kind === 'file') &&
+      typeof item?.type === 'string' &&
+      item.type.startsWith('image/') &&
+      typeof item.getAsFile === 'function'
+    ) {
+      const file = item.getAsFile();
+      if (file) return file;
+    }
+  }
+
+  const files = Array.from(clipboardData.files || []);
+  for (const file of files) {
+    if (typeof file?.type === 'string' && file.type.startsWith('image/')) {
+      return file;
+    }
+  }
+
+  return null;
+};
+
+export const prepareChatImage = async (
+  file,
+  { defaultAlt = 'Shared image' } = {},
+) => {
   if (!file?.type?.startsWith('image/')) {
     throw new Error('Choose a PNG, JPEG, WebP, or GIF image.');
   }
@@ -45,5 +74,12 @@ export const prepareChatImage = async (file) => {
     throw new Error('This image is still too large after compression.');
   }
 
-  return { kind: 'image', url, alt: file.name || 'Shared image' };
+  const cleanName =
+    typeof file.name === 'string' &&
+    file.name.trim() &&
+    file.name.trim().toLowerCase() !== 'image.png'
+      ? file.name.trim()
+      : '';
+
+  return { kind: 'image', url, alt: cleanName || defaultAlt };
 };

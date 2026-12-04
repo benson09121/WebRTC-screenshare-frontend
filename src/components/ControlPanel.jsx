@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useWebRTC } from '../context/useWebRTC';
 import {
+  AudioWaveform,
+  Camera,
   Captions,
   ChevronDown,
   Film,
@@ -13,6 +15,7 @@ import {
   MonitorPlay,
   MonitorUp,
   PhoneOff,
+  Timer,
   Upload,
   UserRound,
   Volume2,
@@ -33,6 +36,11 @@ import {
   createEmptyAudioTrack,
   createEmptyVideoTrack,
 } from '../lib/mediaTracks';
+import { buildMicrophoneAudioConstraints } from '../lib/noiseCancellation';
+import {
+  SCREENSHOT_DELAY_OPTIONS,
+  formatScreenshotDelayLabel,
+} from '../lib/screenshot';
 import {
   formatMediaTime,
   getActiveSubtitleText,
@@ -220,6 +228,12 @@ export const ControlPanel = ({ isIdle }) => {
     setLocalShareSource,
     microphoneLevel,
     setMicrophoneLevel,
+    isNoiseCancellationEnabled,
+    setIsNoiseCancellationEnabled,
+    screenshotDelay,
+    setScreenshotDelay,
+    screenshotCountdown,
+    takeStageScreenshot,
     screenVolume,
     setScreenVolume,
     movieVolume,
@@ -367,9 +381,10 @@ export const ControlPanel = ({ isIdle }) => {
       const constraints = {};
 
       if (!isMuted) {
-        constraints.audio = selectedAudioDevice
-          ? { deviceId: { exact: selectedAudioDevice } }
-          : true;
+        constraints.audio = buildMicrophoneAudioConstraints({
+          deviceId: selectedAudioDevice,
+          noiseCancellation: isNoiseCancellationEnabled,
+        });
       }
       if (!isCameraOff) {
         constraints.video = {
@@ -504,7 +519,10 @@ export const ControlPanel = ({ isIdle }) => {
     if (!isMuted) {
       try {
         const newAudioStream = await navigator.mediaDevices.getUserMedia({
-          audio: { deviceId: { exact: deviceId } },
+          audio: buildMicrophoneAudioConstraints({
+            deviceId,
+            noiseCancellation: isNoiseCancellationEnabled,
+          }),
         });
         const newAudioTrack = newAudioStream.getAudioTracks()[0];
 
@@ -583,9 +601,10 @@ export const ControlPanel = ({ isIdle }) => {
           throw new Error('Media API requires HTTPS or Localhost');
         }
         const newStream = await navigator.mediaDevices.getUserMedia({
-          audio: selectedAudioDevice
-            ? { deviceId: { exact: selectedAudioDevice } }
-            : true,
+          audio: buildMicrophoneAudioConstraints({
+            deviceId: selectedAudioDevice,
+            noiseCancellation: isNoiseCancellationEnabled,
+          }),
         });
         const newAudioTrack = newStream.getAudioTracks()[0];
 
@@ -1986,6 +2005,42 @@ export const ControlPanel = ({ isIdle }) => {
                     value={microphoneLevel}
                     onChange={(value) => setMicrophoneLevel(Number(value))}
                   />
+                  <div className="my-3 h-px bg-white/[0.08]" />
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <AudioWaveform
+                          className="size-3.5 shrink-0 text-zinc-500"
+                          aria-hidden="true"
+                        />
+                        <span
+                          id="noise-cancellation-label"
+                          className="text-xs font-medium text-zinc-300"
+                        >
+                          Noise cancellation
+                        </span>
+                      </div>
+                      <p
+                        id="noise-cancellation-description"
+                        className="mt-1 text-[10px] leading-4 text-zinc-600"
+                      >
+                        Reduces background hum, fan noise, and room echo.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={isNoiseCancellationEnabled}
+                      aria-labelledby="noise-cancellation-label"
+                      aria-describedby="noise-cancellation-description"
+                      onClick={() =>
+                        setIsNoiseCancellationEnabled((enabled) => !enabled)
+                      }
+                      className={`inline-flex h-7 shrink-0 items-center rounded-full border px-2.5 text-[11px] font-semibold transition-colors outline-none focus-visible:ring-2 focus-visible:ring-teal-300 ${isNoiseCancellationEnabled ? 'border-teal-300/40 bg-teal-300/15 text-teal-100' : 'border-white/10 bg-white/[0.05] text-zinc-400 hover:bg-white/[0.09]'}`}
+                    >
+                      {isNoiseCancellationEnabled ? 'On' : 'Off'}
+                    </button>
+                  </div>
                 </PopoverContent>
               </Popover>
             </div>
@@ -2312,6 +2367,140 @@ export const ControlPanel = ({ isIdle }) => {
                   : 'Share a movie'}
               </TooltipContent>
             </Tooltip>
+
+            <div
+              className="flex items-center gap-px"
+              role="group"
+              aria-label="Screenshot controls"
+            >
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    className="size-10 rounded-r-md sm:size-9"
+                    variant={screenshotCountdown > 0 ? 'active' : 'secondary'}
+                    size="icon"
+                    onClick={() => {
+                      takeStageScreenshot?.();
+                    }}
+                    aria-label={
+                      screenshotCountdown > 0
+                        ? `Cancel screenshot timer (${screenshotCountdown}s remaining)`
+                        : screenshotDelay > 0
+                          ? `Take screenshot (${screenshotDelay}s timer)`
+                          : 'Take screenshot'
+                    }
+                  >
+                    {screenshotCountdown > 0 ? (
+                      <span className="font-mono text-xs font-bold text-teal-100">
+                        {screenshotCountdown}s
+                      </span>
+                    ) : (
+                      <Camera className="size-5" />
+                    )}
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {screenshotCountdown > 0
+                    ? `Cancel screenshot (${screenshotCountdown}s)`
+                    : screenshotDelay > 0
+                      ? `Take screenshot (${screenshotDelay}s timer)`
+                      : 'Take screenshot'}
+                </TooltipContent>
+              </Tooltip>
+              <Popover
+                open={activeSettingsMenu === 'screenshot'}
+                onOpenChange={(open) =>
+                  handleSettingsMenuOpenChange('screenshot', open)
+                }
+              >
+                <PopoverTrigger asChild>
+                  <Button
+                    className="h-10 w-6 rounded-l-md px-0 sm:h-9 sm:w-6"
+                    variant={
+                      activeSettingsMenu === 'screenshot'
+                        ? 'active'
+                        : 'secondary'
+                    }
+                    size="icon"
+                    aria-label="Open screenshot timer settings"
+                  >
+                    <ChevronDown className="size-3.5" />
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent
+                  align="end"
+                  side="top"
+                  aria-labelledby="screenshot-settings-title"
+                >
+                  <div className="mb-3">
+                    <h3
+                      id="screenshot-settings-title"
+                      className="text-sm font-semibold text-zinc-100"
+                    >
+                      Stage screenshot
+                    </h3>
+                    <p className="mt-0.5 text-[11px] text-zinc-500">
+                      Capture the stage immediately or after a countdown timer
+                    </p>
+                  </div>
+
+                  <div
+                    role="group"
+                    aria-label="Screenshot timer delay"
+                    className="rounded-xl border border-white/[0.08] bg-white/[0.03] p-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-zinc-400">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Timer
+                          className="size-3.5 text-zinc-500"
+                          aria-hidden="true"
+                        />
+                        Timer delay
+                      </span>
+                      <span className="font-mono text-[10px] text-zinc-500">
+                        {screenshotDelay === 0
+                          ? 'Instant'
+                          : `${screenshotDelay}s delay`}
+                      </span>
+                    </div>
+                    <div className="mt-2 grid grid-cols-4 gap-1">
+                      {SCREENSHOT_DELAY_OPTIONS.map((seconds) => {
+                        const selected = screenshotDelay === seconds;
+                        return (
+                          <button
+                            key={seconds}
+                            type="button"
+                            onClick={() => setScreenshotDelay?.(seconds)}
+                            aria-pressed={selected}
+                            aria-label={`Screenshot timer ${seconds} seconds`}
+                            className={`h-7 rounded-lg text-[11px] font-semibold transition-colors outline-none focus-visible:ring-2 focus-visible:ring-teal-300 ${selected ? 'border border-teal-300/40 bg-teal-300/15 text-teal-100' : 'border border-white/[0.06] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.08] hover:text-white'}`}
+                          >
+                            {formatScreenshotDelayLabel(seconds)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    className="mt-3 h-9 w-full justify-center gap-2 rounded-xl text-xs font-medium"
+                    onClick={() => {
+                      takeStageScreenshot?.();
+                      setActiveSettingsMenu(null);
+                    }}
+                  >
+                    <Camera className="size-3.5 shrink-0 text-teal-200" />
+                    {screenshotCountdown > 0
+                      ? `Cancel timer (${screenshotCountdown}s)`
+                      : screenshotDelay > 0
+                        ? `Start ${screenshotDelay}s screenshot timer`
+                        : 'Capture screenshot now'}
+                  </Button>
+                </PopoverContent>
+              </Popover>
+            </div>
 
             <div className="mx-0.5 h-7 w-px bg-white/10 sm:mx-1" />
 

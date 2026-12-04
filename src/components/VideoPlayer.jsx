@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Camera,
   ChevronDown,
   ChevronUp,
   Ellipsis,
@@ -16,6 +17,13 @@ import {
   X,
 } from 'lucide-react';
 import { useWebRTC } from '../context/useWebRTC';
+import {
+  SCREENSHOT_DELAY_OPTIONS,
+  captureVideoFrame,
+  copyScreenshotBlobToClipboard,
+  downloadScreenshotBlob,
+  normalizeScreenshotDelay,
+} from '../lib/screenshot';
 import { getNextSelectedView } from '../lib/viewSelection';
 import {
   getContainedMediaSize,
@@ -107,6 +115,13 @@ export const VideoPlayer = ({ isIdle }) => {
     setParticipantVolume,
     microphoneLevel,
     setMicrophoneLevel,
+    isNoiseCancellationEnabled = true,
+    setIsNoiseCancellationEnabled,
+    screenshotDelay,
+    setScreenshotDelay,
+    screenshotCountdown,
+    setScreenshotCountdown,
+    registerStageScreenshotHandler,
     screenVolume,
     setScreenVolume,
     movieVolume,
@@ -126,6 +141,10 @@ export const VideoPlayer = ({ isIdle }) => {
   const containerRef = useRef(null);
   const previousSharesRef = useRef({ local: false, remote: false });
   const pictureInPictureErrorTimerRef = useRef(null);
+  const screenshotNoticeTimerRef = useRef(null);
+  const screenshotCountdownIntervalRef = useRef(null);
+  const screenshotCountdownTimeoutRef = useRef(null);
+  const takeScreenshotRef = useRef(null);
 
   const [selectedView, setSelectedView] = useState('remote-camera');
   const [hideMainVideo, setHideMainVideo] = useState(false);
@@ -134,6 +153,10 @@ export const VideoPlayer = ({ isIdle }) => {
   const [gridView, setGridView] = useState(false);
   const [pictureInPictureView, setPictureInPictureView] = useState(null);
   const [pictureInPictureError, setPictureInPictureError] = useState(null);
+  const [screenshotNotice, setScreenshotNotice] = useState(null);
+  const [localScreenshotDelay, setLocalScreenshotDelay] = useState(0);
+  const [localScreenshotCountdown, setLocalScreenshotCountdown] =
+    useState(null);
   const [screenViewMode, setScreenViewMode] = useState('fit');
   const [mainVideoSize, setMainVideoSize] = useState({ width: 0, height: 0 });
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
@@ -237,6 +260,24 @@ export const VideoPlayer = ({ isIdle }) => {
       setPictureInPictureError(null);
       pictureInPictureErrorTimerRef.current = null;
     }, 7000);
+  };
+
+  const dismissScreenshotNotice = () => {
+    window.clearTimeout(screenshotNoticeTimerRef.current);
+    screenshotNoticeTimerRef.current = null;
+    setScreenshotNotice(null);
+  };
+
+  const showScreenshotNotice = (tone, message) => {
+    window.clearTimeout(screenshotNoticeTimerRef.current);
+    setScreenshotNotice({ tone, message });
+    screenshotNoticeTimerRef.current = window.setTimeout(
+      () => {
+        setScreenshotNotice(null);
+        screenshotNoticeTimerRef.current = null;
+      },
+      tone === 'error' ? 7000 : 4000,
+    );
   };
 
   useEffect(() => {
@@ -482,9 +523,184 @@ export const VideoPlayer = ({ isIdle }) => {
     () => () => {
       window.clearTimeout(pictureInPictureErrorTimerRef.current);
       pictureInPictureErrorTimerRef.current = null;
+      window.clearTimeout(screenshotNoticeTimerRef.current);
+      screenshotNoticeTimerRef.current = null;
+      window.clearInterval(screenshotCountdownIntervalRef.current);
+      screenshotCountdownIntervalRef.current = null;
+      window.clearTimeout(screenshotCountdownTimeoutRef.current);
+      screenshotCountdownTimeoutRef.current = null;
     },
     [],
   );
+
+  const activeScreenshotDelay = normalizeScreenshotDelay(
+    screenshotDelay ?? localScreenshotDelay,
+  );
+  const updateScreenshotDelay = (value) => {
+    const normalized = normalizeScreenshotDelay(value);
+    setLocalScreenshotDelay(normalized);
+    setScreenshotDelay?.(normalized);
+  };
+  const activeScreenshotCountdown =
+    screenshotCountdown !== undefined
+      ? screenshotCountdown
+      : localScreenshotCountdown;
+  const updateScreenshotCountdown = (value) => {
+    setLocalScreenshotCountdown(value);
+    setScreenshotCountdown?.(value);
+  };
+
+  const clearScreenshotCountdownTimers = () => {
+    window.clearInterval(screenshotCountdownIntervalRef.current);
+    screenshotCountdownIntervalRef.current = null;
+    window.clearTimeout(screenshotCountdownTimeoutRef.current);
+    screenshotCountdownTimeoutRef.current = null;
+  };
+
+  const cancelScreenshotCountdown = () => {
+    clearScreenshotCountdownTimers();
+    updateScreenshotCountdown(null);
+    setStageAnnouncement('Screenshot timer cancelled.');
+  };
+
+  const resolveScreenshotTarget = () => {
+    const mainVideo = mainVideoRef.current;
+    const remoteCameraVideo = remoteCameraVideoRef.current;
+    const localCameraVideo = localVideoRef.current;
+
+    if (mainVideo && mainVideo.videoWidth > 0 && mainVideo.videoHeight > 0) {
+      return {
+        video: mainVideo,
+        label: mainLabel,
+        mirrored:
+          selectedView === 'remote-camera'
+            ? remoteMirrored !== remoteFlip
+            : selectedView === 'local-camera'
+              ? isMirrored
+              : false,
+        subtitleText: activeMovie?.source.subtitleText || '',
+      };
+    }
+    if (
+      remoteCameraVideo &&
+      remoteCameraVideo.videoWidth > 0 &&
+      remoteCameraVideo.videoHeight > 0
+    ) {
+      return {
+        video: remoteCameraVideo,
+        label: 'Participant',
+        mirrored: remoteMirrored !== remoteFlip,
+        subtitleText: '',
+      };
+    }
+    if (
+      localCameraVideo &&
+      localCameraVideo.videoWidth > 0 &&
+      localCameraVideo.videoHeight > 0
+    ) {
+      return {
+        video: localCameraVideo,
+        label: 'You',
+        mirrored: isMirrored,
+        subtitleText: '',
+      };
+    }
+    return null;
+  };
+
+  const captureImmediateScreenshot = async () => {
+    const target = resolveScreenshotTarget();
+    if (!target) {
+      const errorMessage =
+        externalWatchSession && selectedStageView === 'external-watch'
+          ? 'Third-party watch embeds cannot be captured directly by the browser. Use your system screenshot shortcut.'
+          : 'No active video frame is ready to capture.';
+      showScreenshotNotice('error', errorMessage);
+      setStageAnnouncement(errorMessage);
+      return false;
+    }
+
+    try {
+      const { blob, filename } = await captureVideoFrame(target);
+      downloadScreenshotBlob(blob, filename);
+      const copied = await copyScreenshotBlobToClipboard(blob);
+      const message = copied
+        ? 'Screenshot saved and copied to clipboard.'
+        : 'Screenshot saved.';
+      showScreenshotNotice('success', message);
+      setStageAnnouncement(message);
+      return true;
+    } catch (error) {
+      const message =
+        error.message || 'Screenshot capture failed in this browser.';
+      showScreenshotNotice('error', message);
+      setStageAnnouncement(message);
+      return false;
+    }
+  };
+
+  const handleTakeScreenshot = async (options = {}) => {
+    if (options?.cancel) {
+      cancelScreenshotCountdown();
+      return false;
+    }
+    if (activeScreenshotCountdown > 0 && options?.delaySeconds === undefined) {
+      cancelScreenshotCountdown();
+      return false;
+    }
+
+    const delaySeconds = normalizeScreenshotDelay(
+      options?.delaySeconds !== undefined
+        ? options.delaySeconds
+        : activeScreenshotDelay,
+    );
+
+    if (delaySeconds === 0) {
+      clearScreenshotCountdownTimers();
+      updateScreenshotCountdown(null);
+      return captureImmediateScreenshot();
+    }
+
+    const target = resolveScreenshotTarget();
+    if (!target) {
+      const errorMessage =
+        externalWatchSession && selectedStageView === 'external-watch'
+          ? 'Third-party watch embeds cannot be captured directly by the browser. Use your system screenshot shortcut.'
+          : 'No active video frame is ready to capture.';
+      showScreenshotNotice('error', errorMessage);
+      setStageAnnouncement(errorMessage);
+      return false;
+    }
+
+    clearScreenshotCountdownTimers();
+    dismissScreenshotNotice();
+    let remaining = delaySeconds;
+    updateScreenshotCountdown(remaining);
+    setStageAnnouncement(`Taking screenshot in ${remaining} seconds.`);
+
+    screenshotCountdownIntervalRef.current = window.setInterval(() => {
+      remaining -= 1;
+      if (remaining > 0) {
+        updateScreenshotCountdown(remaining);
+      }
+    }, 1000);
+
+    screenshotCountdownTimeoutRef.current = window.setTimeout(() => {
+      clearScreenshotCountdownTimers();
+      updateScreenshotCountdown(null);
+      captureImmediateScreenshot();
+    }, delaySeconds * 1000);
+
+    return true;
+  };
+  takeScreenshotRef.current = handleTakeScreenshot;
+
+  useEffect(() => {
+    if (typeof registerStageScreenshotHandler !== 'function') return undefined;
+    return registerStageScreenshotHandler((options) =>
+      takeScreenshotRef.current?.(options),
+    );
+  }, [registerStageScreenshotHandler]);
 
   const toggleFullscreen = async () => {
     if (!document.fullscreenElement) {
@@ -707,23 +923,42 @@ export const VideoPlayer = ({ isIdle }) => {
                   </span>
                 </label>
               ) : (
-                <label className="block text-xs">
-                  Your microphone level · {microphoneLevel}%
-                  <input
-                    aria-label="Your microphone level"
-                    className="mt-3 w-full accent-teal-300"
-                    type="range"
-                    min="0"
-                    max="100"
-                    value={microphoneLevel}
-                    onChange={(event) =>
-                      setMicrophoneLevel(Number(event.target.value))
-                    }
-                  />
-                  <span className="mt-2 block text-zinc-400">
-                    Changes the microphone level you send.
-                  </span>
-                </label>
+                <>
+                  <label className="block text-xs">
+                    Your microphone level · {microphoneLevel}%
+                    <input
+                      aria-label="Your microphone level"
+                      className="mt-3 w-full accent-teal-300"
+                      type="range"
+                      min="0"
+                      max="100"
+                      value={microphoneLevel}
+                      onChange={(event) =>
+                        setMicrophoneLevel(Number(event.target.value))
+                      }
+                    />
+                    <span className="mt-2 block text-zinc-400">
+                      Changes the microphone level you send.
+                    </span>
+                  </label>
+                  <div className="mt-3 flex items-center justify-between gap-3 border-t border-white/[0.08] pt-3">
+                    <span className="text-xs text-zinc-300">
+                      Noise cancellation
+                    </span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={isNoiseCancellationEnabled}
+                      aria-label="Noise cancellation"
+                      onClick={() =>
+                        setIsNoiseCancellationEnabled?.((enabled) => !enabled)
+                      }
+                      className={`inline-flex h-7 shrink-0 items-center rounded-full border px-2.5 text-[11px] font-semibold transition-colors outline-none focus-visible:ring-2 focus-visible:ring-teal-300 ${isNoiseCancellationEnabled ? 'border-teal-300/40 bg-teal-300/15 text-teal-100' : 'border-white/10 bg-white/[0.05] text-zinc-400 hover:bg-white/[0.09]'}`}
+                    >
+                      {isNoiseCancellationEnabled ? 'On' : 'Off'}
+                    </button>
+                  </div>
+                </>
               )}
               <Button
                 variant="ghost"
@@ -834,6 +1069,47 @@ export const VideoPlayer = ({ isIdle }) => {
               onClick={dismissPictureInPictureError}
               aria-label="Dismiss Picture-in-Picture error"
               className="text-amber-100 hover:bg-white/10"
+            >
+              <X className="size-4" />
+            </Button>
+          </div>
+        ) : null}
+        {activeScreenshotCountdown > 0 ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="absolute top-20 left-1/2 z-40 flex -translate-x-1/2 items-center gap-3 rounded-full border border-teal-300/35 bg-[#111719]/95 py-1.5 pr-2 pl-4 text-sm text-teal-100 shadow-[0_18px_48px_rgba(0,0,0,0.5)] backdrop-blur-xl"
+          >
+            <Camera className="size-4 text-teal-300" aria-hidden="true" />
+            <span className="text-xs font-medium text-zinc-200">
+              Screenshot in{' '}
+              <span className="font-mono text-sm font-bold text-teal-300">
+                {activeScreenshotCountdown}s
+              </span>
+            </span>
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={cancelScreenshotCountdown}
+              aria-label="Cancel screenshot timer"
+              className="size-7 rounded-full text-zinc-300 hover:bg-white/10 hover:text-white"
+            >
+              <X className="size-3.5" />
+            </Button>
+          </div>
+        ) : null}
+        {screenshotNotice ? (
+          <div
+            role={screenshotNotice.tone === 'error' ? 'alert' : 'status'}
+            className={`absolute top-20 left-1/2 z-40 flex w-[min(26rem,calc(100vw-2rem))] -translate-x-1/2 items-start gap-3 rounded-xl border py-2 pr-2 pl-4 text-sm shadow-xl backdrop-blur-md ${screenshotNotice.tone === 'error' ? 'border-amber-300/20 bg-amber-950/95 text-amber-100' : 'border-teal-300/25 bg-[#111719]/95 text-teal-100'}`}
+          >
+            <p className="min-w-0 flex-1 py-1.5">{screenshotNotice.message}</p>
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={dismissScreenshotNotice}
+              aria-label="Dismiss screenshot notice"
+              className="text-current hover:bg-white/10"
             >
               <X className="size-4" />
             </Button>
@@ -965,6 +1241,44 @@ export const VideoPlayer = ({ isIdle }) => {
                     />
                   </label>
                 ) : null}
+                <Button
+                  variant="ghost"
+                  className="h-10 w-full justify-start gap-2 px-3"
+                  onClick={() =>
+                    handleTakeScreenshot({
+                      delaySeconds: activeScreenshotDelay,
+                    })
+                  }
+                >
+                  <Camera className="size-4" />
+                  {activeScreenshotDelay > 0
+                    ? `Take screenshot (${activeScreenshotDelay}s)`
+                    : 'Take screenshot'}
+                </Button>
+                <div
+                  className="mb-1 flex items-center justify-between gap-1 px-3 py-1"
+                  role="group"
+                  aria-label="Screenshot timer delay"
+                >
+                  <span className="text-[11px] text-zinc-400">Timer</span>
+                  <div className="flex items-center gap-1">
+                    {SCREENSHOT_DELAY_OPTIONS.map((seconds) => {
+                      const active = activeScreenshotDelay === seconds;
+                      return (
+                        <button
+                          key={seconds}
+                          type="button"
+                          onClick={() => updateScreenshotDelay(seconds)}
+                          aria-pressed={active}
+                          aria-label={`Screenshot timer ${seconds} seconds`}
+                          className={`rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-teal-300 ${active ? 'border-teal-300/40 bg-teal-300/15 text-teal-100' : 'border-white/10 bg-white/[0.04] text-zinc-400 hover:bg-white/[0.09] hover:text-zinc-200'}`}
+                        >
+                          {seconds}s
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
                 <Button
                   variant="ghost"
                   className="h-10 w-full justify-start gap-2 px-3"

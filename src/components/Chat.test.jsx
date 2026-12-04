@@ -6,10 +6,25 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { Chat } from './Chat';
 
 const mockedContext = vi.hoisted(() => ({ value: null }));
+const mockedPrepareChatImage = vi.hoisted(() =>
+  vi.fn(async () => ({
+    kind: 'image',
+    url: 'data:image/webp;base64,UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEAAQAcJaQAA3AA/v3AgAA=',
+    alt: 'Pasted image',
+  })),
+);
 
 vi.mock('../context/useWebRTC', () => ({
   useWebRTC: () => mockedContext.value,
 }));
+
+vi.mock('../lib/chatMedia', async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    prepareChatImage: (...args) => mockedPrepareChatImage(...args),
+  };
+});
 
 const createContext = (overrides = {}) => ({
   chatMessages: [],
@@ -149,4 +164,46 @@ test('sends a reply reference and clears the reply composer', () => {
 
   expect(sendMessage).toHaveBeenCalledWith('My reply', 'remote:1:1');
   expect(screen.queryByText('Replying to Participant')).toBeNull();
+});
+
+test('stages a clipboard pasted image and sends it from the composer', async () => {
+  const sendMessage = vi.fn(() => true);
+  mockedContext.value = createContext({ sendMessage });
+
+  render(<Chat />);
+
+  const composer = screen.getByLabelText('Message');
+  const fakeImageFile = new File(['png-bytes'], 'image.png', {
+    type: 'image/png',
+  });
+
+  fireEvent.paste(composer, {
+    clipboardData: {
+      items: [
+        {
+          kind: 'file',
+          type: 'image/png',
+          getAsFile: () => fakeImageFile,
+        },
+      ],
+      files: [fakeImageFile],
+    },
+  });
+
+  expect(await screen.findByLabelText('Pasted image attachment')).toBeTruthy();
+
+  const sendButton = screen.getByRole('button', { name: 'Send message' });
+  expect(sendButton.disabled).toBe(false);
+
+  fireEvent.click(sendButton);
+
+  expect(sendMessage).toHaveBeenCalledWith(
+    '',
+    null,
+    expect.objectContaining({
+      kind: 'image',
+      alt: 'Pasted image',
+    }),
+  );
+  expect(screen.queryByLabelText('Pasted image attachment')).toBeNull();
 });

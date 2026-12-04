@@ -23,7 +23,7 @@ import { Button } from './ui/button';
 import { Textarea } from './ui/textarea';
 import { EmojiPicker } from './EmojiPicker';
 import { GifPicker } from './GifPicker';
-import { prepareChatImage } from '../lib/chatMedia';
+import { extractClipboardImageFile, prepareChatImage } from '../lib/chatMedia';
 
 const timeFormatter = new Intl.DateTimeFormat([], {
   hour: 'numeric',
@@ -108,6 +108,7 @@ export const Chat = () => {
   const [showNotification, setShowNotification] = useState(false);
   const [announcement, setAnnouncement] = useState('');
   const [replyingTo, setReplyingTo] = useState(null);
+  const [pendingAttachment, setPendingAttachment] = useState(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState(null);
   const [mediaError, setMediaError] = useState('');
   const messagesRef = useRef(null);
@@ -191,12 +192,13 @@ export const Chat = () => {
         !event.target?.closest?.('[data-chat-emoji-picker="true"]')
       ) {
         if (replyingTo) setReplyingTo(null);
+        else if (pendingAttachment) setPendingAttachment(null);
         else setIsChatOpen(false);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isChatOpen, replyingTo, setIsChatOpen]);
+  }, [isChatOpen, pendingAttachment, replyingTo, setIsChatOpen]);
 
   useEffect(
     () => () => {
@@ -209,10 +211,17 @@ export const Chat = () => {
   const handleSend = (event) => {
     event?.preventDefault();
     const message = text.trim();
-    if (!message) return;
-    if (sendMessage(message, replyingTo?.id || null)) {
+    if (!message && !pendingAttachment) return;
+    const sent = pendingAttachment
+      ? sendMessage(message, replyingTo?.id || null, pendingAttachment)
+      : sendMessage(message, replyingTo?.id || null);
+    if (sent) {
       setText('');
       setReplyingTo(null);
+      setPendingAttachment(null);
+      setMediaError('');
+    } else if (pendingAttachment) {
+      setMediaError('The attachment could not be sent over this connection.');
     }
   };
 
@@ -265,6 +274,23 @@ export const Chat = () => {
       sendAttachment(await prepareChatImage(file));
     } catch (error) {
       setMediaError(error.message || 'The image could not be sent.');
+    }
+  };
+
+  const handleClipboardPaste = async (event) => {
+    if (!connected) return;
+    const imageFile = extractClipboardImageFile(event.clipboardData);
+    if (!imageFile) return;
+    event.preventDefault();
+    try {
+      setMediaError('');
+      const attachment = await prepareChatImage(imageFile, {
+        defaultAlt: 'Pasted image',
+      });
+      setPendingAttachment(attachment);
+      window.requestAnimationFrame(() => composerRef.current?.focus());
+    } catch (error) {
+      setMediaError(error.message || 'The pasted image could not be prepared.');
     }
   };
 
@@ -375,6 +401,7 @@ export const Chat = () => {
 
       <aside
         data-room-chat="true"
+        onPaste={handleClipboardPaste}
         className={`bg-panel fixed z-[120] flex flex-col overflow-hidden border-l border-white/10 shadow-2xl transition-transform duration-200 ease-out sm:rounded-l-lg ${panelPlacement} ${chatPanelVisible ? 'translate-x-0' : 'translate-x-full'}`}
         role="dialog"
         aria-labelledby="room-chat-title"
@@ -503,7 +530,8 @@ export const Chat = () => {
                                 : 'Participant'}
                             </span>
                             <span className="block max-w-[28rem] truncate text-xs text-zinc-500">
-                              {repliedTo.text}
+                              {repliedTo.text ||
+                                (repliedTo.attachment ? 'Shared image' : '')}
                             </span>
                           </button>
                         ) : (
@@ -512,9 +540,11 @@ export const Chat = () => {
                           </p>
                         )
                       ) : null}
-                      <div className="text-foreground/90 mt-0.5 text-[15px] leading-5 break-words whitespace-pre-wrap">
-                        {message.text}
-                      </div>
+                      {message.text ? (
+                        <div className="text-foreground/90 mt-0.5 text-[15px] leading-5 break-words whitespace-pre-wrap">
+                          {message.text}
+                        </div>
+                      ) : null}
                       {message.attachment ? (
                         <a
                           href={message.attachment.url}
@@ -577,7 +607,8 @@ export const Chat = () => {
                   {replyingTo.from === 'local' ? 'yourself' : 'Participant'}
                 </p>
                 <p className="truncate text-xs text-zinc-500">
-                  {replyingTo.text}
+                  {replyingTo.text ||
+                    (replyingTo.attachment ? 'Shared image' : '')}
                 </p>
               </div>
               <Button
@@ -587,6 +618,38 @@ export const Chat = () => {
                 className="size-8"
                 onClick={() => setReplyingTo(null)}
                 aria-label="Cancel reply"
+              >
+                <X className="size-3.5" />
+              </Button>
+            </div>
+          ) : null}
+          {pendingAttachment ? (
+            <div
+              className="bg-panel-raised mb-2 flex items-center gap-3 rounded-lg border border-white/[0.08] px-3 py-2"
+              aria-label="Pasted image attachment"
+            >
+              <div className="size-10 shrink-0 overflow-hidden rounded-md border border-white/10 bg-black">
+                <img
+                  src={pendingAttachment.url}
+                  alt={pendingAttachment.alt}
+                  className="size-full object-cover"
+                />
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-[11px] font-semibold text-zinc-200">
+                  {pendingAttachment.alt || 'Pasted image'}
+                </p>
+                <p className="text-[11px] text-zinc-500">
+                  Ready to send · press Enter or Send
+                </p>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="size-8"
+                onClick={() => setPendingAttachment(null)}
+                aria-label="Remove pasted image"
               >
                 <X className="size-3.5" />
               </Button>
@@ -644,7 +707,7 @@ export const Chat = () => {
               type="submit"
               size="icon"
               className="size-10 shrink-0 rounded-md md:size-9"
-              disabled={!connected || !text.trim()}
+              disabled={!connected || (!text.trim() && !pendingAttachment)}
               aria-label="Send message"
             >
               <Send className="size-4 md:size-3.5" />
@@ -659,7 +722,10 @@ export const Chat = () => {
             id="chat-composer-help"
             className="mt-1.5 flex items-center justify-between px-1 text-[10px] text-zinc-600"
           >
-            <span>Enter to send · Shift+Enter for a new line</span>
+            <span>
+              Enter to send · Shift+Enter for a new line · Paste image from
+              clipboard
+            </span>
             {text.length >= 1800 ? <span>{text.length}/2000</span> : null}
           </div>
         </form>

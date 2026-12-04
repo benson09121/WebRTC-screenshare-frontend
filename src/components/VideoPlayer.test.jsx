@@ -40,6 +40,13 @@ const createContext = (overrides = {}) => ({
   externalWatchSession: { proposalId: 'watch-session' },
   selectedStageView: 'external-watch',
   setSelectedStageView: vi.fn(),
+  isNoiseCancellationEnabled: true,
+  setIsNoiseCancellationEnabled: vi.fn(),
+  screenshotDelay: 0,
+  setScreenshotDelay: vi.fn(),
+  screenshotCountdown: null,
+  setScreenshotCountdown: vi.fn(),
+  registerStageScreenshotHandler: vi.fn(),
   ...overrides,
 });
 
@@ -102,6 +109,23 @@ test('keeps shared-screen actions inside one options menu', () => {
   ).toBeNull();
 
   fireEvent.click(screen.getByRole('button', { name: 'Their screen options' }));
+  expect(screen.getByRole('button', { name: 'Take screenshot' })).toBeTruthy();
+  expect(
+    screen.getByRole('button', { name: 'Screenshot timer 0 seconds' }),
+  ).toBeTruthy();
+  expect(
+    screen.getByRole('button', { name: 'Screenshot timer 3 seconds' }),
+  ).toBeTruthy();
+  expect(
+    screen.getByRole('button', { name: 'Screenshot timer 5 seconds' }),
+  ).toBeTruthy();
+  expect(
+    screen.getByRole('button', { name: 'Screenshot timer 10 seconds' }),
+  ).toBeTruthy();
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Screenshot timer 5 seconds' }),
+  );
+  expect(mockedContext.value.setScreenshotDelay).toHaveBeenCalledWith(5);
   fireEvent.change(
     screen.getByRole('slider', { name: 'Shared-screen volume' }),
     {
